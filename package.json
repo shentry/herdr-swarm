@@ -1,0 +1,39 @@
+{
+  "name": "herdr-swarm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity-inspired heterogeneous multi-agent Swarm mode & native GPUI board for Herdr (Claude Code, Codex, Pi, Antigravity/agy)",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test:python": "python3 -B -m unittest discover -s tests -p 'test_*.py' -v",
+    "test:mod": "node tests/test_mod.mjs",
+    "test": "npm run test:python && npm run test:mod"
+  },
+  "pi": {
+    "extensions": [
+      "extensions/herdr-swarm.ts"
+    ]
+  },
+  "files": [
+    "mods/swarm/main.js",
+    "mods/swarm/mod.json",
+    "mods/swarm/jsconfig.json",
+    "mods/swarm/swarm.py",
+    "mods/swarm/swarm.svg",
+    "mods/swarm/expand.svg",
+    "mods/swarm/peek.svg",
+    "mods/swarm/refresh.svg",
+    "mods/swarm/send.svg",
+    "extensions/herdr-swarm.ts",
+    "skills/herdr-swarm/SKILL.md",
+    "adapters/claude/commands/herdr-swarm.md",
+    "scripts/install.py",
+    "keys.json",
+    "RECIPE.md",
+    "README.md"
+  ]
+}
