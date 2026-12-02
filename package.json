@@ -1,10 +1,9 @@
 {
   "name": "herdr-swarm",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "description": "Antigravity-inspired heterogeneous multi-agent Swarm mode & native GPUI board for Herdr (Claude Code, Codex, Pi, Antigravity/agy)",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "engines": {
     "node": ">=20.0.0"
   },
@@ -58,5 +57,9 @@
     "keys.json",
     "RECIPE.md",
     "README.md"
-  ]
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shentry/herdr-swarm.git"
+  }
 }

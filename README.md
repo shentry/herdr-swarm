@@ -1,5 +1,8 @@
 # Herdr Swarm（异构多 Agent 蜂群协作插件）
 
+[![herdr-mod](https://img.shields.io/badge/herdr-mod-plugin-brightgreen)](https://github.com/topics/herdr-mod)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 在 **Herdr** 中复刻并扩展 **Google Antigravity `/swarm`** 的多智能体蜂群协作体验——不仅拥有原生的 **Overview（目标 / 任务 / 线程总览） / Board（公共看板） / Members（蜂群名册） / Graph（Hive 蜂巢与 @mention 拓扑回放）** 面板，更打破了单一厂商限制，支持在同一蜂群中自由混编 **Claude Code (`claude`)、Codex (`codex`)、Pi (`pi`)、Antigravity (`agy`)、Cursor (`agent`)、oh-my-pi (`omp`)、Grok (`grok`)** 等异构终端 Agent。
 
 所有成员作为真实的 `herdr-core` (`hc`) 持久交互终端运行：
