@@ -630,26 +630,109 @@ def workspace_docs_rel_or_abs(swarm_id: str, cwd: str) -> str:
     return str(swarm_docs_root(swarm_id))
 
 
-def harvest_worktree_handoffs(swarm_id: str, cwds: list[str]) -> None:
-    """Pull back any newer handoff/context/decisions Markdown files edited directly inside member worktrees."""
+DOC_SHARED_FILES = ("CONTEXT.md", "DECISIONS.md")
+WORKTREE_DIRTY_MSG = "该 worktree 仍有未提交修改；请先合并/提交，或使用 --force 强制清理。"
+
+
+@contextmanager
+def docs_lock(swarm_id: str):
+    """Serialize read-modify-write of a swarm's canonical docs across concurrent swarm.py processes."""
+    lock_path = data_home() / "swarms" / swarm_id / "docs.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def write_text_if_changed(path: Path, content: str) -> None:
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8") == content:
+            return
+    except (OSError, UnicodeDecodeError):
+        pass
+    atomic_write_private(path, content)
+
+
+def merge_markdown(base: str, ours: str, theirs: str) -> str:
+    """3-way union merge so edits made concurrently in different worktrees are all kept."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="swarm-merge-") as tmp:
+            files = {}
+            for label, text in (("ours", ours), ("base", base), ("theirs", theirs)):
+                files[label] = Path(tmp) / f"{label}.md"
+                files[label].write_bytes(text.encode("utf-8"))
+            res = subprocess.run(
+                ["git", "merge-file", "-p", "--union", str(files["ours"]), str(files["base"]), str(files["theirs"])],
+                capture_output=True,
+                timeout=10.0,
+            )
+        if 0 <= res.returncode < 128:
+            return res.stdout.decode("utf-8")
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        pass
+    return ours.rstrip() + "\n\n" + theirs
+
+
+def mirror_belongs_to_other_swarm(wt_docs: Path, swarm_id: str) -> bool:
+    """A `.herdr-swarm/` mirror is per checkout; never harvest one that was last written by a different swarm."""
+    try:
+        head = (wt_docs / "INDEX.md").read_text(encoding="utf-8").splitlines()[0]
+    except (OSError, UnicodeDecodeError, IndexError):
+        return False
+    found = re.search(r"\((sw-[0-9a-f]+)\)", head)
+    return bool(found) and found.group(1) != swarm_id
+
+
+def _harvest_doc(cand: Path, dest: Path, base: Path) -> None:
+    if not cand.is_file() or cand.is_symlink():
+        return
+    try:
+        incoming = cand.read_text(encoding="utf-8")
+        if not dest.exists():
+            atomic_write_private(dest, incoming)
+            return
+        current = dest.read_text(encoding="utf-8")
+        if incoming == current:
+            return
+        if not base.is_file():
+            # No merge base recorded yet (docs last synced by an older version): fall back to newest-wins
+            if cand.stat().st_mtime > dest.stat().st_mtime + 0.05:
+                atomic_write_private(dest, incoming)
+            return
+        base_text = base.read_text(encoding="utf-8")
+        if incoming == base_text:
+            return
+        atomic_write_private(dest, incoming if current == base_text else merge_markdown(base_text, current, incoming))
+    except (OSError, UnicodeDecodeError):
+        return
+
+
+def _harvest_worktree_docs(swarm_id: str, cwds: list[str]) -> None:
     canon = swarm_docs_root(swarm_id)
+    base = canon / ".base"
     for cwd in dict.fromkeys(c for c in cwds if c and os.path.isdir(c)):
         wt_docs = Path(cwd) / ".herdr-swarm"
-        if not wt_docs.is_dir() or wt_docs.is_symlink():
+        if not wt_docs.is_dir() or wt_docs.is_symlink() or mirror_belongs_to_other_swarm(wt_docs, swarm_id):
             continue
-        for shared_name in ("CONTEXT.md", "DECISIONS.md"):
-            cand = wt_docs / shared_name
-            dest = canon / shared_name
-            if cand.is_file() and not cand.is_symlink():
-                if not dest.exists() or cand.stat().st_mtime > dest.stat().st_mtime + 0.05:
-                    atomic_write_private(dest, cand.read_text(encoding="utf-8"))
+        for shared_name in DOC_SHARED_FILES:
+            _harvest_doc(wt_docs / shared_name, canon / shared_name, base / shared_name)
         wt_ho = wt_docs / "handoffs"
         if wt_ho.is_dir() and not wt_ho.is_symlink():
             for hf in wt_ho.glob("*.md"):
-                if hf.is_file() and not hf.is_symlink():
-                    dest = canon / "handoffs" / hf.name
-                    if not dest.exists() or hf.stat().st_mtime > dest.stat().st_mtime + 0.05:
-                        atomic_write_private(dest, hf.read_text(encoding="utf-8"))
+                _harvest_doc(hf, canon / "handoffs" / hf.name, base / "handoffs" / hf.name)
+
+
+def harvest_worktree_handoffs(swarm_id: str, cwds: list[str]) -> None:
+    """Pull back handoff/context/decisions Markdown edited directly inside member worktrees.
+
+    Each file is compared against the copy last mirrored out (`docs/.base/`): untouched mirrors are ignored,
+    a single edit fast-forwards, and edits from several worktrees are 3-way merged instead of overwriting each other.
+    """
+    with docs_lock(swarm_id):
+        _harvest_worktree_docs(swarm_id, cwds)
 
 
 def capture_git_checkpoint_block(cwd: str, branch: str | None, header: str) -> str:
@@ -687,16 +770,52 @@ def capture_git_checkpoint_block(cwd: str, branch: str | None, header: str) -> s
     return "\n".join(lines) + "\n"
 
 
+def read_swarm_docs(swarm_id: str) -> dict[str, Any]:
+    """Read-only view of the canonical docs: no harvesting, mirroring, or git calls (safe for UI polling)."""
+    canon = swarm_docs_root(swarm_id)
+
+    def read(path: Path) -> str:
+        try:
+            return path.read_text(encoding="utf-8") if path.is_file() else ""
+        except (OSError, UnicodeDecodeError):
+            return ""
+
+    handoffs_list = []
+    for hf in sorted((canon / "handoffs").glob("*.md")):
+        txt = read(hf)
+        handoffs_list.append({
+            "member": hf.stem,
+            "filename": f"handoffs/{hf.name}",
+            "updated_at": hf.stat().st_mtime,
+            "summary": summarize_line(txt.splitlines()[-1] if txt.splitlines() else "", 96),
+            "content": txt,
+        })
+    return {
+        "dir": str(canon),
+        "context_md": read(canon / "CONTEXT.md"),
+        "decisions_md": read(canon / "DECISIONS.md"),
+        "index_md": read(canon / "INDEX.md"),
+        "handoffs": handoffs_list,
+    }
+
+
 def sync_swarm_docs(conn: sqlite3.Connection, swarm_id: str) -> dict[str, Any]:
     """Maintain KV-cache-friendly structured Markdown handoff & context docs across all swarm worktrees."""
+    with docs_lock(swarm_id):
+        if not _sync_swarm_docs_locked(conn, swarm_id):
+            return {}
+    return read_swarm_docs(swarm_id)
+
+
+def _sync_swarm_docs_locked(conn: sqlite3.Connection, swarm_id: str) -> bool:
     swarm = conn.execute("SELECT * FROM swarms WHERE swarm_id = ?", (swarm_id,)).fetchone()
     if not swarm:
-        return {}
+        return False
     members = conn.execute("SELECT * FROM members WHERE swarm_id = ? ORDER BY created_at ASC", (swarm_id,)).fetchall()
     posts = conn.execute("SELECT * FROM posts WHERE swarm_id = ? ORDER BY seq ASC", (swarm_id,)).fetchall()
 
     all_cwds = [swarm["root_cwd"], *[m["cwd"] for m in members]]
-    harvest_worktree_handoffs(swarm_id, all_cwds)
+    _harvest_worktree_docs(swarm_id, all_cwds)
 
     canon = swarm_docs_root(swarm_id)
     ctx_file = canon / "CONTEXT.md"
@@ -745,7 +864,7 @@ def sync_swarm_docs(conn: sqlite3.Connection, swarm_id: str) -> dict[str, Any]:
         board_lines.append(f"### #{p['seq']} ({ts}) @{p['sender']} → {to_str}")
         board_lines.append(p["body"].strip())
         board_lines.append("")
-    atomic_write_private(canon / "BOARD.md", "\n".join(board_lines).rstrip() + "\n")
+    write_text_if_changed(canon / "BOARD.md", "\n".join(board_lines).rstrip() + "\n")
 
     # Render compact INDEX.md table of contents
     roster_md = []
@@ -755,7 +874,7 @@ def sync_swarm_docs(conn: sqlite3.Connection, swarm_id: str) -> dict[str, Any]:
         br = f" · branch `{m['branch']}`" if m["branch"] else ""
         ho = f" · handoff: `handoffs/{m['name']}.md`" if m["role"] != "coordinator" else ""
         roster_md.append(f"- **@{m['name']}** (`{m['role']}`, `{m['agent_label']}`){br}{ho}")
-    atomic_write_private(
+    write_text_if_changed(
         canon / "INDEX.md",
         (
             f"# Herdr Swarm Context Pack ({swarm_id})\n\n"
@@ -784,27 +903,29 @@ def sync_swarm_docs(conn: sqlite3.Connection, swarm_id: str) -> dict[str, Any]:
         for fname in ("INDEX.md", "CONTEXT.md", "DECISIONS.md", "BOARD.md"):
             src = canon / fname
             if src.is_file():
-                atomic_write_private(wt_docs / fname, src.read_text(encoding="utf-8"))
+                write_text_if_changed(wt_docs / fname, src.read_text(encoding="utf-8"))
         for hf in (canon / "handoffs").glob("*.md"):
-            atomic_write_private(wt_docs / "handoffs" / hf.name, hf.read_text(encoding="utf-8"))
+            write_text_if_changed(wt_docs / "handoffs" / hf.name, hf.read_text(encoding="utf-8"))
 
-    handoffs_list = []
-    for hf in sorted((canon / "handoffs").glob("*.md")):
-        txt = hf.read_text(encoding="utf-8")
-        handoffs_list.append({
-            "member": hf.stem,
-            "filename": f"handoffs/{hf.name}",
-            "updated_at": hf.stat().st_mtime,
-            "summary": summarize_line(txt.splitlines()[-1] if txt.splitlines() else "", 96),
-            "content": txt,
-        })
-    return {
-        "dir": str(canon),
-        "context_md": ctx_file.read_text(encoding="utf-8"),
-        "decisions_md": dec_file.read_text(encoding="utf-8"),
-        "index_md": (canon / "INDEX.md").read_text(encoding="utf-8"),
-        "handoffs": handoffs_list,
-    }
+    # Record what was just mirrored out as the merge base for the next harvest
+    base = canon / ".base"
+    for fname in DOC_SHARED_FILES:
+        write_text_if_changed(base / fname, (canon / fname).read_text(encoding="utf-8"))
+    for hf in (canon / "handoffs").glob("*.md"):
+        write_text_if_changed(base / "handoffs" / hf.name, hf.read_text(encoding="utf-8"))
+    return True
+
+
+def worktree_is_dirty(wt_path: str) -> bool:
+    ensure_git_exclude_swarm_dir(wt_path)
+    st = subprocess.run(
+        ["git", "--no-optional-locks", "status", "--porcelain"],
+        cwd=wt_path,
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    return st.returncode == 0 and bool(st.stdout.strip())
 
 
 def remove_member_worktree(repo_main: str | None, wt_path: str, force: bool = False, swarm_id: str = "") -> tuple[bool, str]:
@@ -812,17 +933,8 @@ def remove_member_worktree(repo_main: str | None, wt_path: str, force: bool = Fa
         return True, ""
     if os.path.abspath(repo_main) == os.path.abspath(wt_path):
         return False, "不能移除主仓库检出目录。"
-    if not force:
-        ensure_git_exclude_swarm_dir(wt_path)
-        st = subprocess.run(
-            ["git", "--no-optional-locks", "status", "--porcelain"],
-            cwd=wt_path,
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-        )
-        if st.returncode == 0 and st.stdout.strip():
-            return False, "该 worktree 仍有未提交修改；请先合并/提交，或使用 --force 强制清理。"
+    if not force and worktree_is_dirty(wt_path):
+        return False, WORKTREE_DIRTY_MSG
     if swarm_id:
         harvest_worktree_handoffs(swarm_id, [wt_path])
     shutil.rmtree(Path(wt_path) / ".herdr-swarm", ignore_errors=True)
@@ -1047,7 +1159,20 @@ def format_wake_message(swarm: sqlite3.Row, member_name: str, unread_posts: list
     return "\n".join(lines)
 
 
+DELIVERY_CLAIM_TTL = 18.0
+
+
+def terminal_accepts_delivery(live_item: dict[str, Any] | None, created_at: float, now: float) -> bool:
+    """Only deliver when terminal is idle/done (or plain shell/unreported after startup settle)."""
+    t_state, status_word, _ = normalize_hc_status(live_item)
+    if t_state != "live":
+        return False
+    return status_word in ("idle", "done") or (status_word is None and (now - created_at) >= 4.0)
+
+
 def dispatch_unread_for_swarm(conn: sqlite3.Connection, swarm_id: str, live_map: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    # `hc send` is slow: flush the caller's pending writes first so no write lock is held while sending
+    conn.commit()
     swarm = conn.execute("SELECT * FROM swarms WHERE swarm_id = ?", (swarm_id,)).fetchone()
     if not swarm or swarm["status"] != "active":
         return []
@@ -1085,19 +1210,37 @@ def dispatch_unread_for_swarm(conn: sqlite3.Connection, swarm_id: str, live_map:
             continue
 
         max_seq = int(unread_context[-1]["seq"])
+        prev_delivery_seq = int(m["last_delivery_seq"])
+        prev_delivery_at = float(m["last_delivery_at"])
         # Cooldown so we never double-send before a terminal flips from idle to working
-        if int(m["last_delivery_seq"]) >= max_seq and (now - float(m["last_delivery_at"])) < 18.0:
+        if prev_delivery_seq >= max_seq and (now - prev_delivery_at) < DELIVERY_CLAIM_TTL:
+            continue
+        if not terminal_accepts_delivery(live_map.get(m["terminal_address"]), float(m["created_at"]), now):
             continue
 
-        live_item = live_map.get(m["terminal_address"])
-        t_state, status_word, _ = normalize_hc_status(live_item)
-        if t_state != "live":
+        # Claim the delivery atomically (compare-and-set) so the daemon and a concurrent CLI call never both send it;
+        # a claim left behind by a crashed sender expires after DELIVERY_CLAIM_TTL
+        claim_at = time.time()
+        claimed = conn.execute(
+            """
+            UPDATE members
+               SET last_delivery_seq = ?, last_delivery_at = ?
+             WHERE swarm_id = ? AND name = ? AND lifecycle = 'active' AND last_read_seq = ?
+               AND NOT (last_delivery_seq > last_read_seq AND ? - last_delivery_at < ?)
+            """,
+            (max_seq, claim_at, swarm_id, m["name"], unread_since, claim_at, DELIVERY_CLAIM_TTL),
+        ).rowcount
+        conn.commit()
+        if claimed != 1:
             continue
-        # Only deliver when terminal is idle/done (or plain shell/unreported after startup settle)
-        can_send = status_word in ("idle", "done") or (
-            status_word is None and (now - float(m["created_at"])) >= 4.0
-        )
-        if not can_send:
+
+        # Re-check right before sending: the `hc ls` snapshot may be stale, and a permission prompt must never be typed into
+        if not terminal_accepts_delivery(get_hc_terminal(m["terminal_address"]), float(m["created_at"]), time.time()):
+            conn.execute(
+                "UPDATE members SET last_delivery_seq = ?, last_delivery_at = ? WHERE swarm_id = ? AND name = ? AND last_delivery_seq = ?",
+                (prev_delivery_seq, prev_delivery_at, swarm_id, m["name"], max_seq),
+            )
+            conn.commit()
             continue
 
         message = format_wake_message(swarm, m["name"], relevant_mentions, m["cwd"])
@@ -1112,21 +1255,22 @@ def dispatch_unread_for_swarm(conn: sqlite3.Connection, swarm_id: str, live_map:
             conn.execute(
                 """
                 UPDATE members
-                   SET last_read_seq = ?, last_delivery_seq = ?, last_delivery_at = ?, delivery_error = ''
+                   SET last_read_seq = MAX(last_read_seq, ?), last_delivery_seq = ?, last_delivery_at = ?, delivery_error = ''
                  WHERE swarm_id = ? AND name = ?
                 """,
-                (max_seq, max_seq, now, swarm_id, m["name"]),
+                (max_seq, max_seq, time.time(), swarm_id, m["name"]),
             )
             deliveries.append({"swarm_id": swarm_id, "member": m["name"], "terminal": m["terminal_address"], "seq": max_seq})
         else:
             conn.execute(
                 """
                 UPDATE members
-                   SET last_delivery_at = ?, delivery_error = ?
+                   SET last_delivery_seq = ?, last_delivery_at = ?, delivery_error = ?
                  WHERE swarm_id = ? AND name = ?
                 """,
-                (now, summarize_line(err_text, 160), swarm_id, m["name"]),
+                (prev_delivery_seq, time.time(), summarize_line(err_text, 160), swarm_id, m["name"]),
             )
+        conn.commit()
 
     # Optional @monitor stall check: if all active members are waiting, no unread mentions pending, and quiet > 90s
     monitor = next((m for m in members if m["role"] == "monitor" and m["lifecycle"] == "active" and m["terminal_address"]), None)
@@ -1152,6 +1296,7 @@ def dispatch_unread_for_swarm(conn: sqlite3.Connection, swarm_id: str, live_map:
                         "UPDATE members SET last_delivery_at = ? WHERE swarm_id = ? AND name = ?",
                         (now, swarm_id, monitor["name"]),
                     )
+                    conn.commit()
                     deliveries.append({"swarm_id": swarm_id, "member": monitor["name"], "terminal": monitor["terminal_address"], "stall_check": True})
 
     return deliveries
@@ -1222,6 +1367,9 @@ def insert_post(
     text = (body or "").strip()
     if not text:
         raise SwarmError("看板消息内容不能为空。", "empty_body")
+    if not conn.in_transaction:
+        # Take the write lock before reading MAX(seq) so concurrent posters can never pick the same number
+        conn.execute("BEGIN IMMEDIATE")
     roster_rows = conn.execute(
         "SELECT name FROM members WHERE swarm_id = ? AND lifecycle != 'killed' ORDER BY created_at ASC",
         (swarm_id,),
@@ -1503,6 +1651,7 @@ def serialize_swarm_detail(
     live_map: dict[str, dict[str, Any]],
     reader: str | None = None,
     up_to_seq: int | None = None,
+    sync_docs: bool = True,
 ) -> dict[str, Any]:
     swarm_id = swarm["swarm_id"]
     member_rows = conn.execute(
@@ -1616,7 +1765,7 @@ def serialize_swarm_detail(
 
     edges_out = sorted(edge_map.values(), key=lambda e: (-e["count"], -e["last_seq"]))
     threads_out, tasks_out, task_summary = build_threads_and_tasks(conn, swarm, members_out, posts_out, max_seq)
-    docs_out = sync_swarm_docs(conn, swarm_id)
+    docs_out = sync_swarm_docs(conn, swarm_id) if sync_docs else read_swarm_docs(swarm_id)
     swarm_meta = {
         "swarm_id": swarm["swarm_id"],
         "swarmId": swarm["swarm_id"],
@@ -1695,40 +1844,13 @@ def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
             """,
             (swarm_id, space_id, title, goal, root_cwd, repo_main, coord_addr, now, now),
         )
-        swarm_row = conn.execute("SELECT * FROM swarms WHERE swarm_id = ?", (swarm_id,)).fetchone()
-        sync_swarm_docs(conn, swarm_id)
-
-        spawned_inline = True
-        coord_argv = list(coord_prof["argv"])
-        if not coord_addr and coord_prof["key"] != "human" and not args.no_spawn:
-            coord_brief = (
-                goal
-                or f"Coordinate swarm '{title}': split the task into non-overlapping worker slices, add heterogeneous workers + @verifier, and synthesize results."
-            )
-            coord_addr, coord_argv, spawned_inline = spawn_member_terminal(
-                swarm=swarm_row,
-                member_name="coordinator",
-                role="coordinator",
-                profile=coord_prof,
-                model=(args.coordinator_model or "").strip(),
-                workspace_mode="inherit",
-                cwd=root_cwd,
-                branch=None,
-                brief=coord_brief,
-                parent_address=None,
-                open_in_space_tab=bool(args.open_coordinator_tab),
-                roster=[{"name": "coordinator", "role": "coordinator", "agent_label": coord_prof["label"]}],
-            )
-            conn.execute("UPDATE swarms SET coordinator_address = ? WHERE swarm_id = ?", (coord_addr, swarm_id))
-            swarm_row = conn.execute("SELECT * FROM swarms WHERE swarm_id = ?", (swarm_id,)).fetchone()
-
         conn.execute(
             """
             INSERT INTO members (
                 swarm_id, name, role, agent_key, agent_label, icon, tint, model, argv_json,
                 terminal_address, parent_address, workspace_mode, cwd, branch, brief, lifecycle,
                 last_read_seq, created_at
-            ) VALUES (?, 'coordinator', 'coordinator', ?, ?, ?, ?, ?, ?, ?, NULL, 'inherit', ?, NULL, ?, 'active', ?, ?)
+            ) VALUES (?, 'coordinator', 'coordinator', ?, ?, ?, ?, ?, ?, ?, NULL, 'inherit', ?, NULL, ?, 'active', 1, ?)
             """,
             (
                 swarm_id,
@@ -1737,14 +1859,51 @@ def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
                 coord_prof["icon"],
                 1 if coord_prof["tint"] else 0,
                 (args.coordinator_model or "").strip(),
-                json.dumps(coord_argv),
+                json.dumps(list(coord_prof["argv"])),
                 coord_addr,
                 root_cwd,
                 goal,
-                1 if spawned_inline else 0,
                 now,
             ),
         )
+        # Commit before the slow git/hc work so the write lock is never held across subprocess calls
+        conn.commit()
+        swarm_row = conn.execute("SELECT * FROM swarms WHERE swarm_id = ?", (swarm_id,)).fetchone()
+        sync_swarm_docs(conn, swarm_id)
+
+        spawned_inline = True
+        if not coord_addr and coord_prof["key"] != "human" and not args.no_spawn:
+            coord_brief = (
+                goal
+                or f"Coordinate swarm '{title}': split the task into non-overlapping worker slices, add heterogeneous workers + @verifier, and synthesize results."
+            )
+            try:
+                coord_addr, coord_argv, spawned_inline = spawn_member_terminal(
+                    swarm=swarm_row,
+                    member_name="coordinator",
+                    role="coordinator",
+                    profile=coord_prof,
+                    model=(args.coordinator_model or "").strip(),
+                    workspace_mode="inherit",
+                    cwd=root_cwd,
+                    branch=None,
+                    brief=coord_brief,
+                    parent_address=None,
+                    open_in_space_tab=bool(args.open_coordinator_tab),
+                    roster=[{"name": "coordinator", "role": "coordinator", "agent_label": coord_prof["label"]}],
+                )
+            except SwarmError:
+                # Nothing else exists yet: drop the half-created swarm rather than leave it without a coordinator
+                conn.execute("DELETE FROM swarms WHERE swarm_id = ?", (swarm_id,))
+                conn.commit()
+                shutil.rmtree(data_home() / "swarms" / swarm_id, ignore_errors=True)
+                raise
+            conn.execute("UPDATE swarms SET coordinator_address = ? WHERE swarm_id = ?", (coord_addr, swarm_id))
+            conn.execute(
+                "UPDATE members SET terminal_address = ?, argv_json = ?, last_read_seq = ? WHERE swarm_id = ? AND name = 'coordinator'",
+                (coord_addr, json.dumps(coord_argv), 1 if spawned_inline else 0, swarm_id),
+            )
+            swarm_row = conn.execute("SELECT * FROM swarms WHERE swarm_id = ?", (swarm_id,)).fetchone()
 
         if goal:
             wake_existing = bool(getattr(args, "wake_coordinator", False) and coord_addr and not args.bind_self)
@@ -1775,6 +1934,8 @@ def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
                     (swarm_id,),
                 )
 
+        conn.commit()
+        worker_errors: list[dict[str, str]] = []
         if getattr(args, "workers_json", ""):
             try:
                 specs = json.loads(args.workers_json)
@@ -1784,26 +1945,32 @@ def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
                 for spec in specs:
                     if not isinstance(spec, dict) or not spec.get("name") or not spec.get("agent"):
                         continue
-                    w_role = str(spec.get("role") or "worker").strip().lower()
-                    w_prof = resolve_agent_profile(str(spec["agent"]))
-                    _add_single_member(
-                        conn=conn,
-                        swarm=swarm_row,
-                        member_name=validate_member_name(str(spec["name"]), allow_coordinator=(w_role == "coordinator")),
-                        role=w_role,
-                        profile=w_prof,
-                        model=str(spec.get("model") or "").strip(),
-                        workspace_mode=str(spec.get("workspace") or "inherit").strip().lower(),
-                        brief=str(spec.get("brief") or goal or title),
-                        sender="coordinator",
-                        no_spawn=bool(args.no_spawn),
-                    )
+                    # The swarm is already live: report a worker that failed to start instead of aborting the rest
+                    try:
+                        w_role = str(spec.get("role") or "worker").strip().lower()
+                        w_prof = resolve_agent_profile(str(spec["agent"]))
+                        _add_single_member(
+                            conn=conn,
+                            swarm=swarm_row,
+                            member_name=validate_member_name(str(spec["name"]), allow_coordinator=(w_role == "coordinator")),
+                            role=w_role,
+                            profile=w_prof,
+                            model=str(spec.get("model") or "").strip(),
+                            workspace_mode=str(spec.get("workspace") or "inherit").strip().lower(),
+                            brief=str(spec.get("brief") or goal or title),
+                            sender="coordinator",
+                            no_spawn=bool(args.no_spawn),
+                        )
+                    except SwarmError as exc:
+                        conn.rollback()
+                        worker_errors.append({"name": str(spec["name"]), "code": exc.code, "message": exc.message})
 
         live_map = list_hc_terminals()
         dispatch_unread_for_swarm(conn, swarm_id, live_map)
         detail = serialize_swarm_detail(conn, swarm_row, live_map)
         detail["swarmId"] = swarm_id
         detail["title"] = title
+        detail["worker_errors"] = worker_errors
 
     ensure_daemon_running()
     return detail
@@ -1892,26 +2059,40 @@ def _add_single_member(
     if f"@{member_name}" not in brief_body.lower():
         brief_body = f"@{member_name} {brief_body}"
     post = insert_post(conn, swarm_id=swarm_id, sender=sender, body=brief_body, kind="brief", explicit_to=[member_name])
+    # Commit before the slow git/hc work so other members can keep posting meanwhile
+    conn.commit()
     sync_swarm_docs(conn, swarm_id)
 
     term_addr = None
     argv: list[str] = list(profile["argv"])
     delivered_inline = False
     if not no_spawn and profile["key"] != "human":
-        term_addr, argv, delivered_inline = spawn_member_terminal(
-            swarm=swarm,
-            member_name=member_name,
-            role=role,
-            profile=profile,
-            model=model,
-            workspace_mode=workspace_mode,
-            cwd=cwd,
-            branch=branch,
-            brief=brief,
-            parent_address=parent_addr,
-            open_in_space_tab=open_tab,
-            roster=roster,
-        )
+        try:
+            term_addr, argv, delivered_inline = spawn_member_terminal(
+                swarm=swarm,
+                member_name=member_name,
+                role=role,
+                profile=profile,
+                model=model,
+                workspace_mode=workspace_mode,
+                cwd=cwd,
+                branch=branch,
+                brief=brief,
+                parent_address=parent_addr,
+                open_in_space_tab=open_tab,
+                roster=roster,
+            )
+        except SwarmError as exc:
+            # Keep the member (with its worktree, brief and handoff doc) as Stopped so it can be revived or switched
+            conn.execute(
+                "UPDATE members SET lifecycle = 'stopped', delivery_error = ? WHERE swarm_id = ? AND name = ?",
+                (summarize_line(exc.message, 160), swarm_id, member_name),
+            )
+            conn.commit()
+            raise SwarmError(
+                f"{exc.message}（@{member_name} 已登记为 Stopped：可用 revive 重试、switch 换引擎，或 kill 移除。）",
+                exc.code,
+            ) from exc
 
     read_seq = int(post["seq"]) if delivered_inline else pre_max_seq
     conn.execute(
@@ -1930,6 +2111,7 @@ def _add_single_member(
             member_name,
         ),
     )
+    conn.commit()
     return {
         "name": member_name,
         "role": role,
@@ -1986,6 +2168,7 @@ def cmd_add(args: argparse.Namespace) -> dict[str, Any]:
         else:
             specs = [(validate_member_name(args.name, allow_coordinator=(role == "coordinator")), brief_base)]
 
+        conn.commit()
         for m_name, m_brief in specs:
             info = _add_single_member(
                 conn=conn,
@@ -2024,6 +2207,8 @@ def cmd_post(args: argparse.Namespace) -> dict[str, Any]:
             kind=(args.kind or "post").strip().lower(),
             explicit_to=explicit_to,
         )
+        # Commit before the slow git/hc work so other members can keep posting meanwhile
+        conn.commit()
         sync_swarm_docs(conn, swarm["swarm_id"])
         live_map = list_hc_terminals()
         deliveries = dispatch_unread_for_swarm(conn, swarm["swarm_id"], live_map)
@@ -2138,7 +2323,8 @@ def cmd_snapshot(args: argparse.Namespace) -> dict[str, Any]:
             })
 
         up_to = getattr(args, "up_to_seq", None)
-        detail = serialize_swarm_detail(conn, selected, live_map, up_to_seq=up_to) if selected else None
+        # The UI polls this: read the canonical docs only, never rewrite worktree mirrors or shell out to git here
+        detail = serialize_swarm_detail(conn, selected, live_map, up_to_seq=up_to, sync_docs=False) if selected else None
 
     agents_info = installed_agents()
     return {
@@ -2164,19 +2350,34 @@ def cmd_kill(args: argparse.Namespace) -> dict[str, Any]:
         ).fetchone()
         if not member:
             raise SwarmError(f"找不到成员 @{target_name}。", "not_found")
+        has_worktree = member["workspace_mode"] == "worktree" and member["cwd"] != swarm["root_cwd"]
+        cleanup = bool(args.cleanup_worktree) and has_worktree
+        force = bool(args.force)
+
         if member["lifecycle"] == "killed":
+            # A worktree kept at retirement can still be cleaned up later with --cleanup-worktree
+            if cleanup and os.path.exists(member["cwd"]):
+                ok, reason = remove_member_worktree(swarm["repo_main"], member["cwd"], force=force, swarm_id=swarm["swarm_id"])
+                if not ok:
+                    raise SwarmError(reason, "worktree_dirty" if reason == WORKTREE_DIRTY_MSG else "worktree_cleanup_failed")
+                return {"swarm_id": swarm["swarm_id"], "member": target_name, "already_killed": True, "worktree_removed": True}
             return {"swarm_id": swarm["swarm_id"], "member": target_name, "already_killed": True}
 
-        wt_removed = False
-        should_clean_wt = args.cleanup_worktree or member["workspace_mode"] == "worktree"
-        if should_clean_wt and member["workspace_mode"] == "worktree" and member["cwd"] != swarm["root_cwd"]:
-            ok, reason = remove_member_worktree(swarm["repo_main"], member["cwd"], force=bool(args.force), swarm_id=swarm["swarm_id"])
-            if not ok:
-                raise SwarmError(reason, "worktree_dirty")
-            wt_removed = True
+        # Stopping a member and deleting its checkout are separate decisions: only --cleanup-worktree touches the
+        # worktree, and a dirty one is refused up front, before the terminal is stopped
+        if cleanup and not force and os.path.exists(member["cwd"]) and worktree_is_dirty(member["cwd"]):
+            raise SwarmError(
+                WORKTREE_DIRTY_MSG + " 若只想停止成员并保留 worktree，请去掉 --cleanup-worktree。",
+                "worktree_dirty",
+            )
 
         if member["terminal_address"] and os.environ.get("HERDR_SWARM_NO_HC") != "1":
             run_hc(["kill", member["terminal_address"]], timeout=10.0)
+
+        wt_removed, wt_error = False, ""
+        if cleanup:
+            wt_removed, wt_error = remove_member_worktree(swarm["repo_main"], member["cwd"], force=force, swarm_id=swarm["swarm_id"])
+        wt_kept = has_worktree and not wt_removed and os.path.exists(member["cwd"])
 
         now = time.time()
         conn.execute(
@@ -2187,10 +2388,16 @@ def cmd_kill(args: argparse.Namespace) -> dict[str, Any]:
             conn,
             swarm_id=swarm["swarm_id"],
             sender=sender or "system",
-            body=f"Removed @{target_name} from the swarm." + (" (worktree cleaned)" if wt_removed else ""),
+            body=f"Removed @{target_name} from the swarm."
+            + (" (worktree cleaned)" if wt_removed else (f" (worktree kept at `{member['cwd']}`)" if wt_kept else "")),
             kind="post",
         )
-    return {"swarm_id": swarm["swarm_id"], "member": target_name, "killed": True, "worktree_removed": wt_removed}
+    result: dict[str, Any] = {"swarm_id": swarm["swarm_id"], "member": target_name, "killed": True, "worktree_removed": wt_removed}
+    if wt_kept:
+        result["worktree_kept"] = member["cwd"]
+    if wt_error:
+        result["worktree_error"] = wt_error
+    return result
 
 
 def cmd_diff(args: argparse.Namespace) -> dict[str, Any]:
@@ -2236,29 +2443,42 @@ def cmd_close(args: argparse.Namespace) -> dict[str, Any]:
         sid = swarm["swarm_id"]
         now = time.time()
         killed: list[str] = []
+        worktree_errors: list[dict[str, str]] = []
         if args.kill_workers:
-            rows = conn.execute(
-                "SELECT * FROM members WHERE swarm_id = ? AND lifecycle = 'active'",
-                (sid,),
-            ).fetchall()
+            rows = [
+                m
+                for m in conn.execute("SELECT * FROM members WHERE swarm_id = ? AND lifecycle != 'killed'", (sid,)).fetchall()
+                if m["role"] != "coordinator" or args.kill_coordinator
+            ]
+
+            def owns_worktree(m: sqlite3.Row) -> bool:
+                return m["workspace_mode"] == "worktree" and m["cwd"] != swarm["root_cwd"]
+
+            # Refuse before touching anything, so a dirty worktree never leaves the swarm half-closed
+            if args.cleanup_worktrees and not args.force:
+                dirty = [m["name"] for m in rows if owns_worktree(m) and os.path.exists(m["cwd"]) and worktree_is_dirty(m["cwd"])]
+                if dirty:
+                    raise SwarmError(
+                        "以下成员的 worktree 仍有未提交修改：" + "、".join(f"@{n}" for n in dirty) + "；请先合并/提交，或使用 --force 强制清理。",
+                        "worktree_dirty",
+                    )
             for m in rows:
-                if m["role"] == "coordinator" and not args.kill_coordinator:
-                    continue
-                if args.cleanup_worktrees and m["workspace_mode"] == "worktree" and m["cwd"] != swarm["root_cwd"]:
-                    ok, reason = remove_member_worktree(swarm["repo_main"], m["cwd"], force=bool(args.force), swarm_id=sid)
-                    if not ok and not args.force:
-                        raise SwarmError(reason, "worktree_dirty")
                 if m["terminal_address"] and os.environ.get("HERDR_SWARM_NO_HC") != "1":
                     run_hc(["kill", m["terminal_address"]], timeout=10.0)
+                if args.cleanup_worktrees and owns_worktree(m):
+                    ok, reason = remove_member_worktree(swarm["repo_main"], m["cwd"], force=bool(args.force), swarm_id=sid)
+                    if not ok:
+                        worktree_errors.append({"member": m["name"], "message": reason})
                 conn.execute(
                     "UPDATE members SET lifecycle = 'killed', killed_at = ? WHERE swarm_id = ? AND name = ?",
                     (now, sid, m["name"]),
                 )
+                conn.commit()
                 killed.append(m["name"])
         target_status = "archived" if args.archive else "completed"
         conn.execute("UPDATE swarms SET status = ?, updated_at = ? WHERE swarm_id = ?", (target_status, now, sid))
         insert_post(conn, sid, sender or "coordinator", "@all Swarm closed.", kind="done")
-    return {"swarmId": sid, "status": target_status, "killedMembers": killed}
+    return {"swarmId": sid, "status": target_status, "killedMembers": killed, "worktreeErrors": worktree_errors}
 
 
 def cmd_switch(args: argparse.Namespace) -> dict[str, Any]:
@@ -2296,13 +2516,14 @@ def cmd_switch(args: argparse.Namespace) -> dict[str, Any]:
         sync_swarm_docs(conn, sid)
         canon = swarm_docs_root(sid)
         ho_file = canon / "handoffs" / f"{target_name}.md"
-        prior_ho = ho_file.read_text(encoding="utf-8") if ho_file.exists() else f"# Handoff & Checkpoint: @{target_name}\n"
         checkpoint = capture_git_checkpoint_block(
             member["cwd"],
             member["branch"],
             f"Auto-Captured Engine Switch Snapshot ({old_label} -> {new_profile['label']})",
         )
-        atomic_write_private(ho_file, prior_ho.rstrip() + "\n\n" + checkpoint)
+        with docs_lock(sid):
+            prior_ho = ho_file.read_text(encoding="utf-8") if ho_file.exists() else f"# Handoff & Checkpoint: @{target_name}\n"
+            atomic_write_private(ho_file, prior_ho.rstrip() + "\n\n" + checkpoint)
         sync_swarm_docs(conn, sid)
 
         docs_ref = workspace_docs_rel_or_abs(sid, member["cwd"])
@@ -2313,19 +2534,25 @@ def cmd_switch(args: argparse.Namespace) -> dict[str, Any]:
             f"Read `{docs_ref}/handoffs/{target_name}.md` and `{docs_ref}/CONTEXT.md` first for the auto-captured git worktree checkpoint & context, "
             f"then continue seamlessly in `{member['cwd']}` and post your result on the shared board."
         )
-        term_addr, argv, delivered_inline = spawn_member_terminal(
-            swarm=swarm,
-            member_name=target_name,
-            role=member["role"],
-            profile=new_profile,
-            model=next_model,
-            workspace_mode=member["workspace_mode"],
-            cwd=member["cwd"],
-            branch=member["branch"],
-            brief=switch_brief,
-            parent_address=member["parent_address"],
-            roster=roster,
-        )
+        try:
+            term_addr, argv, delivered_inline = spawn_member_terminal(
+                swarm=swarm,
+                member_name=target_name,
+                role=member["role"],
+                profile=new_profile,
+                model=next_model,
+                workspace_mode=member["workspace_mode"],
+                cwd=member["cwd"],
+                branch=member["branch"],
+                brief=switch_brief,
+                parent_address=member["parent_address"],
+                roster=roster,
+            )
+        except SwarmError as exc:
+            raise SwarmError(
+                f"{exc.message}（@{target_name} 的旧终端已停止，工作区与 handoff 检查点完好：可再次 switch，或用 revive 拉起原引擎 {old_label}。）",
+                exc.code,
+            ) from exc
         pre_max_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM posts WHERE swarm_id = ?", (sid,)).fetchone()[0])
         insert_post(
             conn,
@@ -2531,22 +2758,23 @@ def cmd_context(args: argparse.Namespace) -> dict[str, Any]:
         ctx_file = canon / "CONTEXT.md"
         dec_file = canon / "DECISIONS.md"
 
-        if args.file:
-            src_path = Path(args.file).expanduser()
-            if not src_path.is_file():
-                raise SwarmError(f"找不到上下文文件: {args.file}", "file_not_found")
-            atomic_write_private(ctx_file, src_path.read_text(encoding="utf-8"))
-        elif args.set is not None:
-            atomic_write_private(ctx_file, args.set.strip() + "\n")
-        elif args.append:
-            cur = ctx_file.read_text(encoding="utf-8") if ctx_file.exists() else ""
-            atomic_write_private(ctx_file, cur.rstrip() + "\n\n" + args.append.strip() + "\n")
+        with docs_lock(sid):
+            if args.file:
+                src_path = Path(args.file).expanduser()
+                if not src_path.is_file():
+                    raise SwarmError(f"找不到上下文文件: {args.file}", "file_not_found")
+                atomic_write_private(ctx_file, src_path.read_text(encoding="utf-8"))
+            elif args.set is not None:
+                atomic_write_private(ctx_file, args.set.strip() + "\n")
+            elif args.append:
+                cur = ctx_file.read_text(encoding="utf-8") if ctx_file.exists() else ""
+                atomic_write_private(ctx_file, cur.rstrip() + "\n\n" + args.append.strip() + "\n")
 
-        if args.decision:
-            cur_d = dec_file.read_text(encoding="utf-8") if dec_file.exists() else "# Shared Interface & Design Decisions\n"
-            stamp = time.strftime("%H:%M:%S")
-            author = f"@{sender}" if sender else "@coordinator"
-            atomic_write_private(dec_file, cur_d.rstrip() + f"\n- **[{stamp} {author}]**: {args.decision.strip()}\n")
+            if args.decision:
+                cur_d = dec_file.read_text(encoding="utf-8") if dec_file.exists() else "# Shared Interface & Design Decisions\n"
+                stamp = time.strftime("%H:%M:%S")
+                author = f"@{sender}" if sender else "@coordinator"
+                atomic_write_private(dec_file, cur_d.rstrip() + f"\n- **[{stamp} {author}]**: {args.decision.strip()}\n")
 
         docs = sync_swarm_docs(conn, sid)
     return {"swarm_id": sid, "docs": docs}
@@ -2567,25 +2795,26 @@ def cmd_handoff(args: argparse.Namespace) -> dict[str, Any]:
         sync_swarm_docs(conn, sid)
         canon = swarm_docs_root(sid)
         ho_file = canon / "handoffs" / f"{target_name}.md"
-        cur = ho_file.read_text(encoding="utf-8") if ho_file.exists() else f"# Handoff & Checkpoint: @{target_name}\n"
+        with docs_lock(sid):
+            cur = ho_file.read_text(encoding="utf-8") if ho_file.exists() else f"# Handoff & Checkpoint: @{target_name}\n"
 
-        if args.set is not None:
-            updated = args.set.strip() + "\n"
-        else:
-            sec = [f"## Checkpoint ({time.strftime('%H:%M:%S')} · {member['agent_label']})"]
-            if args.done:
-                sec.append(f"- **Completed**: {args.done.strip()}")
-            if args.next:
-                sec.append(f"- **Remaining / Next**: {args.next.strip()}")
-            if args.notes:
-                sec.append(f"- **Context & Notes**: {args.notes.strip()}")
-            if len(sec) == 1:
-                sec.append("- Snapshot recorded.")
-            updated = cur.rstrip() + "\n\n" + "\n".join(sec) + "\n"
-            if args.include_git:
-                updated += "\n" + capture_git_checkpoint_block(member["cwd"], member["branch"], "Worktree Git State")
+            if args.set is not None:
+                updated = args.set.strip() + "\n"
+            else:
+                sec = [f"## Checkpoint ({time.strftime('%H:%M:%S')} · {member['agent_label']})"]
+                if args.done:
+                    sec.append(f"- **Completed**: {args.done.strip()}")
+                if args.next:
+                    sec.append(f"- **Remaining / Next**: {args.next.strip()}")
+                if args.notes:
+                    sec.append(f"- **Context & Notes**: {args.notes.strip()}")
+                if len(sec) == 1:
+                    sec.append("- Snapshot recorded.")
+                updated = cur.rstrip() + "\n\n" + "\n".join(sec) + "\n"
+                if args.include_git:
+                    updated += "\n" + capture_git_checkpoint_block(member["cwd"], member["branch"], "Worktree Git State")
 
-        atomic_write_private(ho_file, updated)
+            atomic_write_private(ho_file, updated)
         docs = sync_swarm_docs(conn, sid)
     return {"swarm_id": sid, "member": target_name, "path": str(ho_file), "docs": docs}
 

@@ -21,11 +21,11 @@ Unlike single-model subagents, heterogeneous CLI models cannot share internal KV
 ```sh
 SWARM_CLI="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods/swarm/swarm.py"
 
-python3 "$SWARM_CLI" init \
+SWARM_ID=$(python3 "$SWARM_CLI" init \
   --bind-self \
   --title "<Short Swarm Title>" \
   --goal "<Clear overall goal and verification gate>" \
-  --cwd "$(pwd)"
+  --cwd "$(pwd)" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["swarm"]["swarm_id"])')
 
 # Populate shared context for progressive on-demand reading by subagents
 python3 "$SWARM_CLI" context --swarm "$SWARM_ID" --set "# Architecture & Contracts
@@ -67,6 +67,8 @@ python3 "$SWARM_CLI" switch --swarm "$SWARM_ID" --member auth-api --agent grok
 ```sh
 python3 "$SWARM_CLI" board --swarm "$SWARM_ID" --text
 python3 "$SWARM_CLI" diff --swarm "$SWARM_ID" --member auth-api
+# `kill` alone stops the member and keeps its worktree; `--cleanup-worktree` also removes the checkout (branch is kept)
+# and is refused while the worktree has uncommitted changes (merge/commit first; `--force` discards them)
 python3 "$SWARM_CLI" kill --swarm "$SWARM_ID" --member auth-api --cleanup-worktree
 python3 "$SWARM_CLI" complete --swarm "$SWARM_ID" --summary "All slices verified, merged, and tests passing."
 ```

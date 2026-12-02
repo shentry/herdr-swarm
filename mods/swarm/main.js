@@ -685,7 +685,9 @@ export default class SwarmPanel extends View {
       throw new Error((res.stderr || res.stdout || "Swarm core returned non-JSON output.").trim());
     }
     if (res.code !== 0 || !parsed.ok) {
-      throw new Error(parsed.error?.message || "Swarm operation failed.");
+      const error = new Error(parsed.error?.message || "Swarm operation failed.");
+      error.code = parsed.error?.code || "";
+      throw error;
     }
     return parsed.data;
   }
@@ -1294,9 +1296,18 @@ export default class SwarmPanel extends View {
       try {
         if (action === "kill") {
           const args = ["kill", "--swarm", swarmId, "--member", member.name];
-          if (this.cleanupWorktreeOnKill) args.push("--cleanup-worktree");
-          await this.command(args);
-          this.notice = `Retired @${member.name}`;
+          let keptDirty = false;
+          try {
+            await this.command(this.cleanupWorktreeOnKill ? [...args, "--cleanup-worktree"] : args);
+          } catch (err) {
+            // Uncommitted work in the worktree: still retire the member, but keep its checkout
+            if (err?.code !== "worktree_dirty") throw err;
+            await this.command(args);
+            keptDirty = true;
+          }
+          this.notice = keptDirty
+            ? `Retired @${member.name} (worktree kept: it has uncommitted changes)`
+            : `Retired @${member.name}`;
         } else if (action === "revive") {
           await this.command(["revive", "--swarm", swarmId, "--member", member.name]);
           this.notice = `Revived @${member.name} with .herdr-swarm/ handoff context`;

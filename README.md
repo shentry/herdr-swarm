@@ -1,14 +1,14 @@
 # Herdr Swarm（异构多 Agent 蜂群协作插件）
 
-在 **Herdr** 中复刻并扩展 **Google Antigravity `/swarm`** 的多智能体蜂群协作体验——不仅拥有原生的 **Board（公共看板） / Members（蜂群名册） / Graph（@mention 拓扑与回放）** 面板，更打破了单一厂商限制，支持在同一蜂群中自由混编 **Claude Code (`claude`)、Codex (`codex`)、Pi (`pi`)、Antigravity (`agy`)、Cursor (`agent`)、oh-my-pi (`omp`)、Grok (`grok`)** 等异构终端 Agent。
+在 **Herdr** 中复刻并扩展 **Google Antigravity `/swarm`** 的多智能体蜂群协作体验——不仅拥有原生的 **Overview（目标 / 任务 / 线程总览） / Board（公共看板） / Members（蜂群名册） / Graph（Hive 蜂巢与 @mention 拓扑回放）** 面板，更打破了单一厂商限制，支持在同一蜂群中自由混编 **Claude Code (`claude`)、Codex (`codex`)、Pi (`pi`)、Antigravity (`agy`)、Cursor (`agent`)、oh-my-pi (`omp`)、Grok (`grok`)** 等异构终端 Agent。
 
 所有成员作为真实的 `herdr-core` (`hc`) 持久交互终端运行：
 - **公共 `@mention` 看板驱动**：所有任务简报（Brief）、跨成员提问、Diff 摘要与测试报告统一发布在单调递增（`#1, #2, ...`）的公共看板上。
 - **空闲零 Token 休眠、提及自动唤醒**：成员完成当前轮次后自动进入 `Standing by (Waiting)` 休眠态，零消耗等待；一旦看板出现 `@member`、`@group`（如 `@fix` 匹配 `fix-1..N`）或 `@all` 提及，后台调度器会在目标终端空闲时通过 `hc send` 自动投递未读看板贴并唤醒它。
 - **双模式工作区隔离**：按成员角色支持 `inherit`（共享仓库目录）与 `worktree`（复用 Herdr 原生 `~/.herdr/worktrees/<repo>/swarm-...` 独立 Git 分支副本），并行改代码互不踩踏。
-- **Herdr 原生双形态 GPUI 面板**：
-  - **右侧边栏紧凑模式**（`Board | Members | Graph` 三页签，对标 Antigravity App 右侧 Swarm Pane）；
-  - **全尺寸三栏大看板模式**（`Roster | Posts/Graph | Message 详情`，对标 Antigravity CLI `/swarm board`，支持 `j/k`、`f`、`p`、`o` 键盘导航）。
+- **Herdr 原生自适应 GPUI 面板**（`Overview | Board | Members | Graph` 四页签，可停靠右侧边栏、弹出独立窗口或作为标签页打开）：
+  - `Overview` 汇总目标、任务、线程与团队；`Board` 是可搜索的看板与发帖框；`Members` 管理异构引擎、worktree handoff 与引擎热切换；`Graph` 提供 Hive 蜂巢、Mentions 拓扑与时间线回放。
+  - 支持 `j/k`、`f`、`p`、`o`、`1`-`4` 键盘导航。
   - 一键 `Peek` 悬浮预览任意成员实时终端、一键转为独立 Tab、查看成员 Git `Diff`、或发送一对一私聊干预（`Steer`）。
 
 ---
@@ -38,7 +38,7 @@ python3 scripts/install.py --apply --replace --integrate-herdr-ui
 ## 打开蜂群面板的三种方式
 
 1. **顶栏右侧 `Swarm` 按钮 / 快捷键 `Cmd+Alt+S`**：在当前工作空间右侧面板栈展开或收起 Swarm 侧边栏（与 `Files`、`Changes`、`Bridge` 并列，按 Space 记忆状态）。
-2. **快捷键 `Cmd+Shift+S` 或命令面板 `Swarm: Open Multi-Agent Board`**：呼出 `1040×720` 三栏全尺寸大看板窗口（也可以执行 `herdr-app do mod.open --name swarm`）。
+2. **快捷键 `Cmd+Shift+S` 或命令面板 `Swarm: Open Multi-Agent Board`**：呼出 `780×780` 独立大看板窗口（也可以执行 `herdr-app do mod.open --name swarm`）。
 3. **独立标签页**：执行 `herdr-app do tab.new --name Swarm --mod swarm`，将其作为标准 Tab 打开并支持与终端左右分屏。
 
 ---
@@ -91,6 +91,8 @@ $SWARM board --text
 $SWARM status --text
 
 # 6. 查看成员工作区 Git Diff、移除已完成成员或标记蜂群完成
+#    kill 默认只停止终端并保留 worktree；加 --cleanup-worktree 才删除检出目录（分支保留）。
+#    worktree 有未提交修改时 --cleanup-worktree 会拒绝且不停止成员，--force 才强制删除。
 $SWARM diff --member auth-worker
 $SWARM kill --member auth-worker --cleanup-worktree
 $SWARM complete --summary "全部模块验证通过并已合并。"
@@ -107,4 +109,13 @@ npm test
 herdr-app check ./mods/swarm
 ```
 
-测试全部运行于临时隔离目录（`HERDR_SWARM_HOME` 与模拟 `hc` 状态），不会向真实运行中的 Agent 注入消息，也不会触碰真实用户数据库。
+测试全部运行于临时隔离目录（`HERDR_SWARM_HOME` 与模拟 `hc` 状态），不会向真实运行中的 Agent 注入消息，也不会触碰真实用户数据库，也不读取你的全局 git 配置与 hook。
+
+### 并发与一致性约定
+
+- **看板序号**：发帖在 `BEGIN IMMEDIATE` 写事务内分配 `#seq`，多个成员同时发帖不会撞号。
+- **不在写事务里做慢操作**：`hc run` / `hc send` / git 子进程都在提交之后执行，一次慢投递不会让其他成员发帖超时。
+- **投递先认领再发送**：调度器用一次条件更新认领某成员的未读，再复查终端状态后才 `hc send`，后台 daemon 与 CLI 不会重复投递；认领 18 秒后过期。
+- **共享文档三方合并**：`.herdr-swarm/` 里的 `CONTEXT.md`、`DECISIONS.md`、`handoffs/*.md` 以上次镜像出去的版本（`docs/.base/`）为基准做合并，多个 worktree 各自的修改都会保留。
+- **面板轮询只读**：`snapshot` 不再同步文档；同步发生在 `init`、`add`、`post`、`handoff`、`context`、`switch`、`revive`、`board`、`status`。
+- **启动失败不留孤儿**：Coordinator 启动失败时回收刚建的蜂群；Worker 启动失败时保留为 `Stopped` 成员，可 `revive`、`switch` 或 `kill`。

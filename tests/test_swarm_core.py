@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PROJECT = Path(__file__).resolve().parents[1]
 SWARM_SCRIPT = PROJECT / "mods/swarm/swarm.py"
@@ -14,6 +15,10 @@ SWARM_SCRIPT = PROJECT / "mods/swarm/swarm.py"
 
 class SwarmCoreTests(unittest.TestCase):
     def setUp(self) -> None:
+        # Keep the developer's global/system git config (identity, hooks, templates) out of the test repos
+        env_patch = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.swarm_home = self.root / "swarm-data"
@@ -54,10 +59,16 @@ if cmd == "ls":
 elif cmd == "get":
     addr = args[1]
     if addr in terms:
-        print(json.dumps(terms[addr]))
+        item = dict(terms[addr])
+        if "status_on_get" in item:
+            item["status"] = item.pop("status_on_get")
+        print(json.dumps(item))
     else:
         sys.exit(3)
 elif cmd == "run":
+    if os.environ.get("TEST_HC_FAIL_RUN") == "1":
+        sys.stderr.write("spawn refused\\n")
+        sys.exit(7)
     next_id = f"t{100 + len(terms)}"
     sep = args.index("--") if "--" in args else len(args)
     argv = args[sep + 1:]
@@ -106,7 +117,7 @@ else:
             return []
         return [json.loads(line) for line in self.hc_log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    def run_cli(self, *args: str, env_extra: dict[str, str] | None = None, expect_ok: bool = True):
+    def cli_env(self, env_extra: dict[str, str] | None = None) -> dict[str, str]:
         env = dict(os.environ)
         env.update({
             "HERDR_SWARM_HOME": str(self.swarm_home),
@@ -119,11 +130,14 @@ else:
         env.pop("HC_TERMINAL_ID", None)
         if env_extra:
             env.update(env_extra)
+        return env
+
+    def run_cli(self, *args: str, env_extra: dict[str, str] | None = None, expect_ok: bool = True):
         proc = subprocess.run(
             [sys.executable, str(SWARM_SCRIPT), *args],
             capture_output=True,
             text=True,
-            env=env,
+            env=self.cli_env(env_extra),
         )
         if "--text" in args:
             return proc
@@ -508,6 +522,149 @@ else:
         self.assertIn("E2E scenarios & packaging", thread_titles)
         self.assertIn("Final release verification gate", thread_titles)
         self.assertTrue(any(h["member"] == "e2e-runner" for h in detail["docs"]["handoffs"]))
+
+    def _new_swarm(self, title: str) -> str:
+        init = self.run_cli("init", "--cwd", str(self.repo), "--title", title, "--coordinator-agent", "human")
+        return init["swarm"]["swarm_id"]
+
+    def _add(self, swarm_id: str, name: str, agent: str = "claude", workspace: str = "inherit", **kwargs):
+        return self.run_cli(
+            "add", "--swarm", swarm_id, "--name", name, "--agent", agent, "--workspace", workspace,
+            "--brief", f"Work on the {name} slice.", **kwargs,
+        )
+
+    def test_concurrent_posts_get_unique_contiguous_seqs(self) -> None:
+        swarm_id = self._new_swarm("Concurrent Board")
+        self._add(swarm_id, "auth")
+        procs = [
+            subprocess.Popen(
+                [sys.executable, str(SWARM_SCRIPT), "post", "--swarm", swarm_id, "--from", "auth", "--body", f"progress update {i}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=self.cli_env(),
+            )
+            for i in range(8)
+        ]
+        results = [json.loads(p.communicate()[0]) for p in procs]
+        self.assertTrue(all(r["ok"] for r in results), msg=[r for r in results if not r["ok"]])
+        seqs = sorted(r["data"]["post"]["seq"] for r in results)
+        self.assertEqual(seqs, list(range(seqs[0], seqs[0] + 8)))
+        board = self.run_cli("snapshot", "--swarm", swarm_id)["active"]["posts"]
+        self.assertEqual(sum(1 for p in board if p["body"].startswith("progress update")), 8)
+
+    def test_dispatch_rechecks_terminal_state_right_before_sending(self) -> None:
+        swarm_id = self._new_swarm("Approval Gate")
+        t_rev = self._add(swarm_id, "reviewer", agent="pi")["added"][0]["terminal_address"]
+
+        # `hc ls` still reports idle, but by the time we are about to send the terminal shows a permission prompt
+        self.mock_terms = json.loads(self.mock_terms_file.read_text(encoding="utf-8"))
+        self.mock_terms[t_rev]["status"] = "idle"
+        self.mock_terms[t_rev]["status_on_get"] = "blocked"
+        self._write_terms()
+        post = self.run_cli("post", "--swarm", swarm_id, "--from", "user", "--body", "@reviewer please review the diff")
+        self.assertEqual(post["deliveries"], [])
+        self.assertFalse(any(c[:2] == ["send", t_rev] for c in self._hc_calls()))
+
+        # The mention stays queued and is delivered once the prompt is resolved
+        del self.mock_terms[t_rev]["status_on_get"]
+        self._write_terms()
+        tick = self.run_cli("tick", "--swarm", swarm_id)
+        self.assertEqual([d["member"] for d in tick["deliveries"]], ["reviewer"])
+        self.assertEqual(sum(1 for c in self._hc_calls() if c[:2] == ["send", t_rev]), 1)
+        self.assertEqual(self.run_cli("tick", "--swarm", swarm_id)["deliveries"], [])
+
+    def test_kill_keeps_worktree_unless_cleanup_is_requested(self) -> None:
+        swarm_id = self._new_swarm("Retire Members")
+        info = self._add(swarm_id, "wip", workspace="worktree")["added"][0]
+        wt_path = Path(info["cwd"])
+        (wt_path / "draft.txt").write_text("uncommitted work\n", encoding="utf-8")
+
+        # Asking for cleanup of a dirty worktree is refused up front: the member keeps running
+        err = self.run_cli("kill", "--swarm", swarm_id, "--member", "wip", "--cleanup-worktree", expect_ok=False)
+        self.assertEqual(err["code"], "worktree_dirty")
+        terms = json.loads(self.mock_terms_file.read_text(encoding="utf-8"))
+        self.assertEqual(terms[info["terminal_address"]]["state"], "live")
+
+        # A plain kill stops the member and leaves its worktree and uncommitted work alone
+        killed = self.run_cli("kill", "--swarm", swarm_id, "--member", "wip")
+        self.assertTrue(killed["killed"])
+        self.assertFalse(killed["worktree_removed"])
+        self.assertEqual(killed["worktree_kept"], str(wt_path))
+        self.assertEqual((wt_path / "draft.txt").read_text(encoding="utf-8"), "uncommitted work\n")
+        terms = json.loads(self.mock_terms_file.read_text(encoding="utf-8"))
+        self.assertEqual(terms[info["terminal_address"]]["state"], "finished")
+
+        # The kept worktree of a retired member can be cleaned later; dirty still needs --force
+        err = self.run_cli("kill", "--swarm", swarm_id, "--member", "wip", "--cleanup-worktree", expect_ok=False)
+        self.assertEqual(err["code"], "worktree_dirty")
+        self.assertTrue(wt_path.exists())
+        forced = self.run_cli("kill", "--swarm", swarm_id, "--member", "wip", "--cleanup-worktree", "--force")
+        self.assertTrue(forced["worktree_removed"])
+        self.assertFalse(wt_path.exists())
+
+    def test_worktree_doc_edits_are_merged_and_snapshot_is_read_only(self) -> None:
+        swarm_id = self._new_swarm("Shared Decisions")
+        wt_a = Path(self._add(swarm_id, "a", workspace="worktree")["added"][0]["cwd"])
+        wt_b = Path(self._add(swarm_id, "b", workspace="worktree")["added"][0]["cwd"])
+        mirrors = [self.repo / ".herdr-swarm", wt_a / ".herdr-swarm", wt_b / ".herdr-swarm"]
+
+        def append(path: Path, line: str) -> None:
+            path.write_text(path.read_text(encoding="utf-8") + line + "\n", encoding="utf-8")
+
+        # Two workers record decisions in their own worktrees between syncs: both must survive everywhere
+        append(wt_a / ".herdr-swarm/DECISIONS.md", "- A: handlers use snake_case")
+        append(wt_b / ".herdr-swarm/DECISIONS.md", "- B: API returns Result<T>")
+        self.run_cli("post", "--swarm", swarm_id, "--from", "a", "--body", "@coordinator decisions recorded")
+        for mirror in mirrors:
+            text = (mirror / "DECISIONS.md").read_text(encoding="utf-8")
+            self.assertIn("- A: handlers use snake_case", text, msg=str(mirror))
+            self.assertIn("- B: API returns Result<T>", text, msg=str(mirror))
+
+        # A direct worktree edit and a CLI write to the same file are merged as well
+        append(wt_b / ".herdr-swarm/DECISIONS.md", "- B2: paginate with cursors")
+        self.run_cli("context", "--swarm", swarm_id, "--decision", "C: errors use problem+json")
+        for mirror in mirrors:
+            text = (mirror / "DECISIONS.md").read_text(encoding="utf-8")
+            for expected in ("- A: handlers use snake_case", "- B: API returns Result<T>", "- B2: paginate with cursors", "C: errors use problem+json"):
+                self.assertIn(expected, text, msg=str(mirror))
+            self.assertEqual(text.count("- B2: paginate with cursors"), 1)
+
+        # snapshot (polled by the UI) only reads: it neither harvests worktree edits nor rewrites any mirror
+        append(wt_a / ".herdr-swarm/handoffs/a.md", "- Direct note not synced yet")
+        before = {p: p.stat().st_mtime_ns for m in mirrors for p in m.rglob("*.md")}
+        snap = self.run_cli("snapshot", "--swarm", swarm_id)
+        self.assertEqual(before, {p: p.stat().st_mtime_ns for m in mirrors for p in m.rglob("*.md")})
+        a_doc = next(h for h in snap["active"]["docs"]["handoffs"] if h["member"] == "a")
+        self.assertNotIn("Direct note not synced yet", a_doc["content"])
+        self.run_cli("post", "--swarm", swarm_id, "--from", "a", "--body", "@coordinator handoff updated")
+        self.assertIn("Direct note not synced yet", (self.repo / ".herdr-swarm/handoffs/a.md").read_text(encoding="utf-8"))
+
+    def test_spawn_failure_leaves_no_orphans(self) -> None:
+        fail_run = {"TEST_HC_FAIL_RUN": "1"}
+
+        # Coordinator fails to start: the half-created swarm is dropped
+        err = self.run_cli(
+            "init", "--cwd", str(self.repo), "--title", "Doomed", "--goal", "never starts", "--coordinator-agent", "claude",
+            env_extra=fail_run, expect_ok=False,
+        )
+        self.assertEqual(err["code"], "spawn_failed")
+        self.assertEqual(self.run_cli("snapshot")["swarms"], [])
+
+        # Worker fails to start: it stays on the roster as Stopped (worktree, brief and handoff intact) and can be revived
+        swarm_id = self._new_swarm("Flaky Spawn")
+        err = self._add(swarm_id, "flaky", agent="codex", workspace="worktree", env_extra=fail_run, expect_ok=False)
+        self.assertEqual(err["code"], "spawn_failed")
+        flaky = next(m for m in self.run_cli("snapshot", "--swarm", swarm_id)["active"]["members"] if m["name"] == "flaky")
+        self.assertEqual((flaky["lifecycle"], flaky["state"], flaky["terminal_address"]), ("stopped", "stopped", None))
+        self.assertTrue(Path(flaky["cwd"]).is_dir())
+        self.assertTrue((Path(flaky["cwd"]) / ".herdr-swarm/handoffs/flaky.md").is_file())
+
+        revived = self.run_cli("revive", "--swarm", swarm_id, "--member", "flaky")
+        self.assertTrue(revived["revived"])
+        flaky = next(m for m in self.run_cli("snapshot", "--swarm", swarm_id)["active"]["members"] if m["name"] == "flaky")
+        self.assertEqual(flaky["lifecycle"], "active")
+        self.assertEqual(flaky["terminal_address"], revived["terminal_address"])
 
 
 if __name__ == "__main__":
